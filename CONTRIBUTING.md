@@ -81,20 +81,29 @@ CI reports completion or actionable failures after the build and MTR run finish.
 ## Merge changes across versions
 
 Target the oldest applicable version: `8.0`, `8.4`, `9.7`, or `trunk`.
-A collaborator with Write access or higher comments `/integrate` on a PR.
-During beta, the merge bot allows source and resolution PRs without an
-approving review. Unresolved conversations and outstanding change requests
-still block integration. The collaborator who applied `OCA Verified` must also have
-Write access or higher.
+A collaborator with Write access or higher comments `/integrate` on an
+approved PR. The collaborator who applied `OCA Verified` must also have
+Write access or higher. Each resolution PR also needs its own `OCA Verified`
+label. Changes to protected automation need a current approval from one of
+the [automation owners](.github/CODEOWNERS).
 One Actions pipeline prepares the complete forward chain, runs the full build,
 MTR, unit, and format jobs for every affected version, then publishes the tested
 commits in one atomic push. The original contributor commits are preserved in
-the target branch and carried forward through trunk.
+the target branch and carried forward through trunk. The first branch
+fast-forwards to the reviewed PR head when possible. Later branches always
+receive explicit merge commits.
+
+If you anticipate a conflict and the original target can fast-forward, you
+can [prepare a resolution PR](Docs/ce-merge-process.md#prepare-a-forward-resolution-before-integration)
+for the next version directly from the original PR head. Once both PRs
+are approved, comment `/integrate #456` on the original PR, replacing
+`456` with the resolution PR number. Leave the resolution PR open.
+The bot detects forward resolutions from merge history. No special PR
+description is required. Run the command on the original PR only.
 
 For a conflict on a later version, follow the bot's instructions on the
-original PR and retry with the reviewed resolution PR. Use
-`/integrate --prepare-forward=<branch>` to prepare a reviewed branch-specific
-change. On an `8.4` PR, `/integrate --null-merge=9.7,trunk` carries the change
+original PR and retry with the reviewed resolution PR.
+On an `8.4` PR, `/integrate --null-merge=9.7,trunk` carries the change
 into the newer branches' history while keeping their files unchanged.
 A moved branch requires a new integration run. If the push response is lost,
 compare the remote branch tips with the tested commits before retrying.

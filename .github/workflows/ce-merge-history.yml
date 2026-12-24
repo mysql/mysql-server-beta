@@ -1,0 +1,22 @@
+# Copyright (c) 2026, Oracle and/or its affiliates.
+name: Release history audit
+on:
+  schedule:
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ancestry:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/ce_merge
+            .github/ce-merge-policy.json
+          sparse-checkout-cone-mode: false
+      - name: Check forward ancestry across all release branches
+        run: python3 -m scripts.ce_merge.audit
