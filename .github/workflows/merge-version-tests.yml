@@ -26,8 +26,6 @@ permissions:
 # Tests run without the merge credential on disposable runners.
 jobs:
   build:
-    # TODO(CE demo): remove this switch and its reporter guard after stabilization.
-    if: github.repository != 'RidhaOracle/mysql-server' || vars.CE_PAUSE_BUILDS != 'true'
     name: Debug build (${{ matrix.compiler }})
     runs-on: ubuntu-24.04
     timeout-minutes: 360
@@ -125,15 +123,7 @@ jobs:
       - name: Show ccache stats
         if: always()
         run: ccache --show-stats
-      - name: Run unit tests (CE demo, MTR skipped)
-        if: github.repository == 'RidhaOracle/mysql-server' && matrix.compiler == 'gcc'
-        working-directory: source
-        run: |
-          mkdir -p build/mysql-test/var
-          ../trusted/scripts/ci/run_unit_tests.sh
   mtr:
-    # TODO(CE demo): remove this guard and the temporary GCC unit-test step after the demo.
-    if: github.repository != 'RidhaOracle/mysql-server'
     name: MTR (${{ matrix.shard }})
     runs-on: ubuntu-24.04
     timeout-minutes: 360

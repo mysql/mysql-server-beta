@@ -37,19 +37,14 @@ class PrConfigurationTests(unittest.TestCase):
                     subprocess.run([sys.executable, "-c", script], env=env, check=True)
                     self.assertEqual(output.read_text().strip(), "matched=true" if expected else "")
 
-    def test_beta_demo_skips_only_mtr(self):
-        for build, mtr in [('pr-build.yml', 'mtr.yml'),
-                           ('merge-version-tests.yml', 'merge-version-tests.yml')]:
-            job = (WORKFLOWS / mtr).read_text().split('\n  mtr:\n', 1)[1]
-            self.assertIn("if: github.repository != 'RidhaOracle/mysql-server'",
-                          job.split('    runs-on:', 1)[0])
-            compiler = (WORKFLOWS / build).read_text().split('\n  mtr:\n', 1)[0]
-            self.assertIn('compiler: [gcc, clang]', compiler)
-            self.assertIn("if: github.repository == 'RidhaOracle/mysql-server' && matrix.compiler == 'gcc'", compiler)
-            self.assertIn('../trusted/scripts/ci/run_unit_tests.sh', compiler)
-        self.assertIn("github.event.workflow_run.name != 'MTR'",
-                      (WORKFLOWS / 'pr-ci-report.yml').read_text())
-        self.assertIn('  format:', (WORKFLOWS / 'merge-version-tests.yml').read_text())
+    def test_full_build_and_mtr_are_enabled(self):
+        for name in ('pr-build', 'mtr', 'merge-version-tests', 'pr-ci-report'):
+            workflow = (WORKFLOWS / (name + '.yml')).read_text()
+            self.assertNotIn('CE_PAUSE_BUILDS', workflow)
+            self.assertNotIn('RidhaOracle/mysql-server', workflow)
+            if name in ('mtr', 'merge-version-tests'):
+                self.assertIn('run_unit_tests.sh', workflow)
+                self.assertIn('run_mtr', workflow)
 
     def test_pr_targets_match_policy(self):
         for name in ("assign-codeowners", "clang-format", "mtr", "pr-build"):
