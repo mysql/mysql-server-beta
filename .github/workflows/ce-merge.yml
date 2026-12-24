@@ -49,6 +49,7 @@ jobs:
         name: Prepare every affected version
         env:
           GH_TOKEN: ${{ github.token }}
+          CE_BETA_OPTIONAL_REVIEW: ${{ vars.CE_BETA_OPTIONAL_REVIEW }}
         run: python3 -m scripts.ce_merge.pipeline prepare
       - id: candidates
         if: steps.prepare.outputs.versions != ''
@@ -121,4 +122,5 @@ jobs:
         env:
           CE_PUBLISH_TOKEN: ${{ steps.publisher.outputs.token }}
           GH_TOKEN: ${{ github.token }}
+          CE_BETA_OPTIONAL_REVIEW: ${{ vars.CE_BETA_OPTIONAL_REVIEW }}
         run: python3 -m scripts.ce_merge.pipeline publish

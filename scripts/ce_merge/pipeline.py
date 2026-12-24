@@ -67,7 +67,7 @@ def check_standalone(graph, github, policy, pr, base):
     raise ResolutionBlocked(resolution_notice(pr['number'], matches[0]))
 
 
-def source(github, policy, number, identity=None):
+def source(github, policy, number, identity=None, *, ordinary=False):
     pr = github.pull(number)
     require(pr['base']['repo']['full_name'] == policy['repository'], 'Wrong repository')
     require(pr['base']['ref'] in policy['branches'], 'Unsupported target branch')
@@ -81,7 +81,10 @@ def source(github, policy, number, identity=None):
     require(not re.search(r'^\s*(?:Resolution-PR|Merge-Through|Merge-Reason|Upmerge[^:]*|Backport[^:]*):',
                           body, re.M | re.I), 'Remove obsolete merge metadata; this pipeline uses only the fixed branch chain')
     check_oca(github, policy, pr)
-    github.reviewed(pr)
+    optional = (ordinary and policy['repository'] == 'mysql/mysql-server-beta'
+                and os.environ.get('GITHUB_REPOSITORY') == policy['repository']
+                and os.environ.get('CE_BETA_OPTIONAL_REVIEW') == 'true')
+    github.reviewed(pr, require_approval=not optional)
     return pr
 
 
@@ -193,7 +196,7 @@ def build_candidates(graph, github, number, head, steps, resolutions, directory,
 
 def prepare(github, policy, number, directory, actor, resolution_numbers=(), *,
             null_merge=(), requested_head=None):
-    pr = source(github, policy, number)
+    pr = source(github, policy, number, ordinary=not (resolution_numbers or null_merge))
     require(requested_head is None or pr['head']['sha'] == requested_head,
             'PR changed during authorization. Post a fresh /integrate.')
     chain = policy['branches']
@@ -239,7 +242,8 @@ def prepare(github, policy, number, directory, actor, resolution_numbers=(), *,
 
 def publish(github, policy, plan, directory):
     require(github.can_integrate(plan['actor']), 'Integration maintainer no longer has access')
-    pr = source(github, policy, plan['pr'], plan['identity'])
+    ordinary = not (plan['resolutions'] or plan['null_merge'])
+    pr = source(github, policy, plan['pr'], plan['identity'], ordinary=ordinary)
     chain = policy['branches']
     steps = plan['steps']
     require([step['branch'] for step in steps] == chain[chain.index(pr['base']['ref']):],
@@ -261,7 +265,7 @@ def publish(github, policy, plan, directory):
             if step['branch'] in null_merge:
                 require(step['tree'] == graph.tree(base), 'Null merge changed the destination tree')
             previous = candidate
-        source(github, policy, plan['pr'], plan['identity'])
+        source(github, policy, plan['pr'], plan['identity'], ordinary=ordinary)
         candidates = {step['branch']: step['after'] for step in steps[1:]}
         for resolution in plan['resolutions']:
             require(candidates.get(resolution['branch']) == resolution['head']

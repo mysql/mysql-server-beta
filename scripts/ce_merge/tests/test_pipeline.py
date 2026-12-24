@@ -52,6 +52,23 @@ class PipelineTests(unittest.TestCase):
         prepare(self.api, self.policy, 1, self.directory, 'owner', resolutions)
         return json.loads((self.directory / 'plan.json').read_text())
 
+    def test_ordinary_beta_request_without_review_rechecks_oca_before_push(self):
+        beta = 'mysql/mysql-server-beta'
+        self.policy['repository'] = beta
+        self.api.pulls[1]['base']['repo']['full_name'] = beta
+        self.api.approved = False
+        with patch.dict(os.environ, GITHUB_REPOSITORY=beta, CE_BETA_OPTIONAL_REVIEW='true'):
+            plan = self.plan()
+            self.api.unverified.add(1)
+            with self.assertRaisesRegex(Blocked, 'OCA missing'):
+                publish(self.api, self.policy, plan, self.directory)
+            self.api.unverified.clear()
+            with patch.dict(os.environ, CE_BETA_OPTIONAL_REVIEW='false'):
+                with self.assertRaisesRegex(Blocked, 'Missing current maintainer review'):
+                    publish(self.api, self.policy, plan, self.directory)
+            publish(self.api, self.policy, plan, self.directory)
+            self.assertEqual(self.api.branch('lts'), self.head)
+
     def test_authorization_through_atomic_publication_with_simulated_review(self):
         from scripts.ce_merge.github import GitHub
         from scripts.ce_merge.pipeline import authorize

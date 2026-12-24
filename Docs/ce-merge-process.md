@@ -8,6 +8,14 @@ to verify the contribution and apply the label. Each resolution PR needs its
 own verification, even when the same person opened both PRs. After correcting
 the label, retry the command on the original PR.
 
+Only in `mysql/mysql-server-beta`, setting the Actions repository variable
+`CE_BETA_OPTIONAL_REVIEW` to exactly `true` temporarily permits ordinary
+`/integrate` requests without a +1. Delete the variable to require approval
+again for new runs. Cancel any outstanding runs before changing the setting.
+Resolution chains, null merges and automation changes still require review.
+OCA checks, maintainer access, unresolved threads and outstanding change
+requests still block publication when their requirements are unmet.
+
 Changes to workflows, local actions, CI, integration or security sync scripts,
 merge policy files and CODEOWNERS require approval of the current PR head
 by one of @RidhaOracle, @seemasundara or @gopshank. The reviewer must have

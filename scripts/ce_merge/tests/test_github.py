@@ -116,6 +116,28 @@ class ReviewTests(unittest.TestCase):
             self.api.pull(12)
 
 
+    def test_beta_switch_applies_only_to_ordinary_sources_and_fails_closed(self):
+        beta = "mysql/mysql-server-beta"
+        policy = dict(self.api.policy, repository=beta, branches=["trunk"])
+        self.pr.update(state="open", draft=False)
+        self.pr["base"].update(ref="trunk", repo={"full_name": beta})
+        self.api.pull = MagicMock(return_value=self.pr)
+        self.api.resolution_source = MagicMock(return_value=None)
+        self.reviews = []
+        with patch.dict(os.environ, GITHUB_REPOSITORY=beta, CE_BETA_OPTIONAL_REVIEW="true"):
+            source(self.api, policy, 12, ordinary=True)
+            with self.assertRaisesRegex(Blocked, "Current-head approval"):
+                source(self.api, policy, 12, ordinary=False)
+            with self.assertRaisesRegex(Blocked, "@RidhaOracle"):
+                self.api.reviewed(self.pr, automation=True)
+            with patch.dict(os.environ, GITHUB_REPOSITORY="org/ce"):
+                with self.assertRaisesRegex(Blocked, "Current-head approval"):
+                    source(self.api, policy, 12, ordinary=True)
+            for value in ("", "false", "yes"):
+                with patch.dict(os.environ, CE_BETA_OPTIONAL_REVIEW=value):
+                    with self.assertRaisesRegex(Blocked, "Current-head approval"):
+                        source(self.api, policy, 12, ordinary=True)
+
     def test_no_review_exception_still_checks_change_requests_and_threads(self):
         self.reviews = []
         self.api.reviewed(self.pr, require_approval=False)
