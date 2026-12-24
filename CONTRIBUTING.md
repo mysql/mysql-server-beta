@@ -82,19 +82,31 @@ CI reports completion or actionable failures after the build and MTR run finish.
 
 Target the oldest applicable version: `8.0`, `8.4`, `9.7`, or `trunk`.
 A collaborator with Write access or higher comments `/integrate` on an
-open PR. During pipeline iteration, reviewer approval is optional. The
-collaborator who applied `OCA Verified` must also have Write access or higher.
-The demo integration workflow prepares the forward chain and publishes it
-in one atomic push. Per-version integration CI is temporarily skipped.
-The ordinary PR build, MTR and formatting checks remain enabled.
-The original contributor commits are preserved in
-the target branch and carried forward through trunk.
+approved PR. The collaborator who applied `OCA Verified` must also have
+Write access or higher. Each resolution PR also needs its own `OCA Verified`
+label. Changes to protected automation need a current approval from one of
+the [automation owners](.github/CODEOWNERS).
+One Actions pipeline prepares the complete forward chain, runs the full build,
+MTR, unit, and format jobs for every affected version, then publishes the tested
+commits in one atomic push. The original contributor commits are preserved in
+the target branch and carried forward through trunk. The first branch
+fast-forwards to the reviewed PR head when possible. Later branches always
+receive explicit merge commits.
 
-For a conflict on a later version, prepare a resolution PR and
-comment `/integrate #<resolution-PR>` on the original PR. A moved branch
-requires a new integration run. A rejected atomic push leaves every branch
-unchanged. If the push response is lost, compare the remote branch tips with
-the tested commits before retrying.
+If you anticipate a conflict and the original target can fast-forward, you
+can [prepare a resolution PR](Docs/ce-merge-process.md#prepare-a-forward-resolution-before-integration)
+for the next version directly from the original PR head. Once both PRs
+are approved, comment `/integrate #456` on the original PR, replacing
+`456` with the resolution PR number. Leave the resolution PR open.
+The bot detects forward resolutions from merge history. No special PR
+description is required. Run the command on the original PR only.
+
+For a conflict on a later version, follow the bot's instructions on the
+original PR and retry with the reviewed resolution PR.
+On an `8.4` PR, `/integrate --null-merge=9.7,trunk` carries the change
+into the newer branches' history while keeping their files unchanged.
+A moved branch requires a new integration run. If the push response is lost,
+compare the remote branch tips with the tested commits before retrying.
 See the [merge pipeline](Docs/ce-merge-process.md) for configuration and cutover.
 Undisclosed security code and tests must remain private, including in forks and
 PR descriptions.
@@ -107,7 +119,7 @@ published here so the contract is mutual and visible:
 | Stage                                   | Target            |
 |-----------------------------------------|-------------------|
 | First maintainer response on a new PR   | 3 business days   |
-| First response on a `good first issue`  | 5 business days   |
+| First response on a `good first issue`  | 2 business days   |
 | Review round-trip after you push        | 5 business days   |
 
 If a PR goes quiet past these windows, ping `@mysql/triage` on the thread.
