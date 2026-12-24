@@ -30,6 +30,14 @@ class StartNotificationTests(unittest.TestCase):
         self.assertEqual(api.repo.call_args.args[:2], ("/issues/12/comments", "POST"))
 
 
+    def test_start_notification_failure_does_not_mask_authorization(self):
+        api = GitHub({})
+        api.repo = MagicMock(side_effect=Blocked("HTTP 403"))
+        with self.assertLogs(level="WARNING") as logs:
+            api.announce_start(12, 21, "https://github.com/org/ce/actions/runs/123")
+        self.assertIn("Could not post integration start", logs.output[-1])
+
+
 class ReviewTests(unittest.TestCase):
     def setUp(self):
         self.pr = {"number": 12, "base": {"sha": "a" * 40}, "head": {"sha": "b" * 40},
@@ -57,6 +65,19 @@ class ReviewTests(unittest.TestCase):
         else:
             raise AssertionError(payload["query"])
         return {"data": {"repository": {"pullRequest": value}}}
+
+    def test_automation_requires_an_independent_current_owner_review(self):
+        with self.assertRaisesRegex(Blocked, '@RidhaOracle'):
+            self.api.reviewed(self.pr, automation=True)
+        self.reviews[0]['user']['login'] = 'ridhaoracle'
+        self.api.reviewed(self.pr, automation=True)
+        self.pr['user']['login'] = 'RidhaOracle'
+        with self.assertRaisesRegex(Blocked, '@RidhaOracle'):
+            self.api.reviewed(self.pr, automation=True)
+        self.pr['user']['login'] = 'contributor'
+        self.reviews[0]['commit_id'] = 'a' * 40
+        with self.assertRaisesRegex(Blocked, '@RidhaOracle'):
+            self.api.reviewed(self.pr, automation=True)
 
     def test_current_maintainer_review_passes_without_codeowners(self):
         self.api.reviewed(self.pr)
@@ -195,6 +216,7 @@ class ReviewTests(unittest.TestCase):
         self.pr.update(state="open", draft=False, labels=[])
         self.pr["base"].update(ref="trunk", repo={"full_name": "org/ce"})
         self.api.pull = MagicMock(return_value=self.pr)
+        self.api.resolution_source = MagicMock(return_value=None)
         self.api.comment = MagicMock()
         policy = {**self.api.policy, "branches": ["trunk"]}
         with patch.dict(os.environ, {"GITHUB_RUN_ID": "123"}):
@@ -203,12 +225,9 @@ class ReviewTests(unittest.TestCase):
         pr, key, body = self.api.comment.call_args.args
         self.assertEqual(pr["number"], 12)
         self.assertEqual(key, "oca-verification")
-        self.assertEqual(body, (
-            "⚠️ **Integration blocked — OCA verification required.**\n\n"
-            "Please ensure you have signed the [Oracle Contributor Agreement (OCA)]"
-            "(https://oca.opensource.oracle.com) before retrying `/integrate`.\n\n"
-            "[Integration run](https://github.com/org/ce/actions/runs/123)"
-        ))
+        self.assertIn("Missing `OCA Verified`", body)
+        self.assertIn("same arguments", body)
+        self.assertIn("https://github.com/org/ce/actions/runs/123", body)
 
 
 class IdentityAndReportingTests(unittest.TestCase):
@@ -222,12 +241,32 @@ class IdentityAndReportingTests(unittest.TestCase):
         self.api.pages = MagicMock(return_value=[])
         self.pr = {"number": 1, "head": {"sha": "a" * 40}}
 
-    def test_token_must_belong_to_the_configured_automation_account(self):
-        self.api.request = MagicMock(return_value={"id": 42})
-        self.api.verify_identity()
-        self.api.request.return_value = {"id": 99}
-        with self.assertRaisesRegex(Blocked, "configured automation account"):
-            self.api.verify_identity()
+    def test_only_reporting_bot_can_link_a_resolution(self):
+        from scripts.ce_merge.pipeline import link_resolution
+        link_resolution(self.api, self.pr, 17)
+        body = self.api.repo.call_args.args[2]['body']
+        self.api.pages.return_value = [{'user': {'id': 99}, 'body': body}]
+        self.assertIsNone(self.api.resolution_source(1))
+        self.api.pages.return_value.append({'user': {'id': 42}, 'body': body})
+        self.assertEqual(self.api.resolution_source(1), 17)
+
+    def test_publication_requires_separate_repository_scoped_installation_token(self):
+        os.environ.update(GITHUB_REPOSITORY="example/ce", GH_TOKEN="report", CE_PUBLISH_TOKEN="")
+        self.api.request = MagicMock()
+        with self.assertRaisesRegex(Blocked, "CE_PUBLISH_TOKEN"):
+            self.api.publication_token()
+        os.environ["CE_PUBLISH_TOKEN"] = "publish"
+        self.api.request.return_value = {"total_count": 1, "repositories": [{"full_name": "example/ce"}]}
+        self.assertEqual(self.api.publication_token(), "publish")
+        self.api.request.assert_called_once_with("GET", "/installation/repositories", token="publish")
+        self.assertEqual(self.api.token(), "report")
+        for count, repo in [(2, "example/ce"), (1, "example/other")]:
+            self.api.request.return_value = {"total_count": count, "repositories": [{"full_name": repo}]}
+            with self.assertRaisesRegex(Blocked, "scoped"):
+                self.api.publication_token()
+        os.environ["GITHUB_REPOSITORY"] = "other/ce"
+        with self.assertRaisesRegex(Blocked, "Wrong workflow"):
+            self.api.publication_token()
 
     def test_status_uses_commit_statuses_and_deduplicates_unchanged_results(self):
         self.api.status(self.pr, "Merge check", "failure", "CI did not pass")
@@ -250,30 +289,6 @@ class IdentityAndReportingTests(unittest.TestCase):
         self.api.pages.return_value = [spoof, {"id": 2, "body": marker + "Old", "user": {"id": 42}}]
         self.api.comment(self.pr, "readiness", "Ready")
         self.api.repo.assert_called_once_with("/issues/comments/2", "PATCH", {"body": marker + "Ready"})
-
-    def test_new_commands_and_reruns_preserve_previous_failure_comments(self):
-        comments = [{"user": {"id": 42}, "body": "<!-- ce-merge:oca-verification -->\nOld"}]
-        self.api.pages.return_value = comments
-        for run, attempt in [("101", "1"), ("102", "1"), ("102", "2")]:
-            with patch.dict(os.environ, GITHUB_RUN_ID=run, GITHUB_RUN_ATTEMPT=attempt):
-                self.api.repo.reset_mock()
-                self.api.comment(self.pr, "oca-verification", "OCA required")
-                path, method, payload = self.api.repo.call_args.args
-                self.assertEqual((path, method), ("/issues/1/comments", "POST"))
-                comments.append({"id": len(comments), "user": {"id": 42}, **payload})
-                self.api.comment(self.pr, "oca-verification", "OCA required")
-                self.api.comment(self.pr, "failure", "Failed", fallback=True)
-                self.api.repo.assert_called_once()
-
-    def test_fallback_ignores_other_runs_and_non_bot_comments(self):
-        with patch.dict(os.environ, GITHUB_RUN_ID="102", GITHUB_RUN_ATTEMPT="1"):
-            self.api.pages.return_value = [
-                {"user": {"id": 42}, "body": "<!-- ce-merge:101:1:preparation -->\nOld"},
-                {"user": {"id": 99}, "body": "<!-- ce-merge:102:1:recovery -->\nSpoof"},
-            ]
-            self.api.comment(self.pr, "failure", "Failed", fallback=True)
-            self.api.repo.assert_called_once_with("/issues/1/comments", "POST", {
-                "body": "<!-- ce-merge:102:1:failure -->\nFailed"})
 
     def test_lost_comment_response_is_recovered_by_lookup(self):
         body = "<!-- ce-merge:operation:test -->\nComplete"

@@ -5,12 +5,13 @@ import http.client
 import json
 import logging
 import os
+import re
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
-from .policy import Blocked, require, sha
+from .policy import AUTOMATION_OWNERS, Blocked, require, sha
 
 
 class OcaVerificationBlocked(Blocked):
@@ -29,21 +30,30 @@ class GitHub:
         self.policy = policy
 
     def token(self):
-        token = os.environ.get("CE_MERGE_TOKEN", "")
-        require(token.strip(), "CE_MERGE_TOKEN is required")
+        token = os.environ.get("GH_TOKEN", "")
+        require(token.strip(), "GH_TOKEN is required")
         return token
 
-    def verify_identity(self):
-        identity = self.request("GET", "/user")
-        require(self.policy.get("bot_user_id", 0) > 0 and
-                identity["id"] == self.policy["bot_user_id"],
-                "CE_MERGE_TOKEN must belong to the configured automation account")
+    def verify_repository(self):
+        require(os.environ.get("GITHUB_REPOSITORY") == self.policy["repository"],
+                "Wrong workflow repository")
 
-    def request(self, method, path, data=None):
+    def publication_token(self):
+        """Only the OIDC publication step supplies this installation credential."""
+        self.verify_repository()
+        token = os.environ.get("CE_PUBLISH_TOKEN", "")
+        require(token.strip(), "CE_PUBLISH_TOKEN is required")
+        scope = self.request("GET", "/installation/repositories", token=token)
+        require(scope.get("total_count") == 1 and
+                [repo["full_name"] for repo in scope["repositories"]] == [self.policy["repository"]],
+                "Publication token must be scoped to this repository alone")
+        return token
+
+    def request(self, method, path, data=None, *, token=None):
         require(path.startswith("/") and not path.startswith("//"), "Invalid API path")
         req = urllib.request.Request("https://api.github.com" + path,
             data=json.dumps(data).encode() if data is not None else None, method=method,
-            headers={"Authorization": "Bearer " + self.token(),
+            headers={"Authorization": "Bearer " + (token or self.token()),
                      "Accept": "application/vnd.github+json", "Content-Type": "application/json",
                      "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "mysql-ce-merge"})
         attempts = 3 if method in ("GET", "HEAD") else 1
@@ -99,7 +109,7 @@ class GitHub:
         access = self.repo("/collaborators/" + urllib.parse.quote(login, safe="") + "/permission")
         return access.get("role_name") in ("write", "maintain", "admin")
 
-    def reviewed(self, pr, require_approval=True):
+    def reviewed(self, pr, require_approval=True, *, automation=False):
         """Check approval of the current PR head and outstanding review objections."""
         head = sha(pr['head']['sha'])
         owner, name = self.policy["repository"].split("/")
@@ -119,15 +129,21 @@ class GitHub:
         for review in self.pages(f'/pulls/{pr["number"]}/reviews'):
             if review["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
                 latest[review["user"]["login"]] = review
-        approved = False
+        approvers = set()
         for login, review in latest.items():
             if review["state"] not in ("APPROVED", "CHANGES_REQUESTED"):
                 continue
             if not self.can_integrate(login):
                 continue
             require(review["state"] != "CHANGES_REQUESTED", "A reviewer with Write, Maintain, or Admin access has requested changes")
-            approved |= review["commit_id"] == head
-        require(not require_approval or approved,
+            if review["commit_id"] == head:
+                approvers.add(login.lower())
+        if automation:
+            approvers.discard(pr["user"]["login"].lower())
+            owners = ", ".join("@" + login for login in AUTOMATION_OWNERS)
+            require(any(login.lower() in approvers for login in AUTOMATION_OWNERS),
+                    f"PR #{pr['number']} changes trusted automation. Current-head approval required from one of {owners}.")
+        require(not require_approval or approvers,
                 "Current-head approval from a collaborator with Write, Maintain, or Admin access is missing")
 
     def oca(self, pr):
@@ -164,24 +180,36 @@ class GitHub:
             self.repo(f"/issues/comments/{comment_id}/reactions", "POST", {"content": "rocket"})
         except (Blocked, ConnectionError) as error:
             logging.warning("Could not react to /integrate: %s", error)
-        self.repo(f"/issues/{number}/comments", "POST", {
-            "body": f"Integration started. [Follow the integration run]({run_url})\n\n"
-                    "All affected versions must pass before merging. Conflicts or moved branches stop the run."
-        })
+        try:
+            self.repo(f"/issues/{number}/comments", "POST", {
+                "body": f"Integration started. [Follow the integration run]({run_url})\n\n"
+                        "All affected versions must pass before merging. Conflicts or moved branches stop the run."
+            })
+        except (Blocked, ConnectionError) as error:
+            logging.warning("Could not post integration start: %s", error)
 
-    def comment(self, pr, key, body, *, fallback=False):
-        # Keep each attempt's history. A repeated write within one attempt
-        # can still recover a lost response without posting a duplicate.
-        prefix = "<!-- ce-merge:"
-        if run_id := os.environ.get("GITHUB_RUN_ID"):
-            prefix += f"{int(run_id)}:{int(os.environ.get('GITHUB_RUN_ATTEMPT', '1'))}:"
-        marker = f"{prefix}{key} -->"
+    def resolution_source(self, number):
+        """A previous association can deny standalone use, never authorize a merge."""
+        for comment in self.pages(f'/issues/{int(number)}/comments'):
+            if comment['user']['id'] != self.policy['bot_user_id']:
+                continue
+            body = comment.get('body') or ''
+            match = re.match(r'<!-- ce-merge:resolution -->\n<!-- source-pr:([1-9][0-9]{0,9}) -->', body)
+            if match:
+                return int(match[1])
+        return None
+
+    def earlier_pulls(self, branches):
+        return [(int(pr['number']), sha(pr['head']['sha']))
+                for pr in self.pages('/pulls?state=open')
+                if pr['base']['ref'] in branches]
+
+    def comment(self, pr, key, body):
+        marker = f"<!-- ce-merge:{key} -->"
         text = marker + "\n" + body
         comments = self.pages(f'/issues/{pr["number"]}/comments')
-        own = [c for c in comments if c.get("user", {}).get("id") == self.policy["bot_user_id"]]
-        if fallback and any(c.get("body", "").startswith(prefix) for c in own):
-            return
-        previous = next((c for c in own if c.get("body", "").startswith(marker + "\n")), None)
+        previous = next((c for c in comments if c.get("user", {}).get("id") == self.policy["bot_user_id"]
+                         and c.get("body", "").startswith(marker + "\n")), None)
         if previous:
             if previous["body"] != text:
                 self.repo(f'/issues/comments/{previous["id"]}', "PATCH", {"body": text})

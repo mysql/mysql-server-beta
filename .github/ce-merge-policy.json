@@ -1,6 +1,5 @@
 {
-  "repository": "RidhaOracle/mysql-server",
-  "require_approval": false,
+  "repository": "mysql/mysql-server-beta",
   "branches": [
     "8.0",
     "8.4",
@@ -13,7 +12,7 @@
     "internal-sec"
   ],
   "forbidden_metadata_patterns": [],
-  "bot_user_id": 91072007,
+  "bot_user_id": 41898282,
   "ci_suites": {
     "8.0": {
       "replication": "binlog,binlog_gtid,binlog_nogtid,clone,federated,group_replication,rpl,rpl_gtid,rpl_nogtid",

@@ -102,7 +102,12 @@ jobs:
           PYTHON
           git -c core.hooksPath=/dev/null fetch --no-tags ../pipeline/candidates.bundle 'refs/ce-candidates/*:refs/ce-candidates/*'
           test "$(git rev-parse "$CANDIDATE^{tree}")" = "$TREE"
-          test "$(git rev-parse "$CANDIDATE^1")" = "$BASE"
+          if jq -e --arg sha "$CANDIDATE" '.head == $sha and .steps[0].after == $sha' ../pipeline/plan.json >/dev/null; then
+            git merge-base --is-ancestor "$BASE" "$CANDIDATE"
+          else
+            test "$(git rev-parse "$CANDIDATE^1")" = "$BASE"
+            git rev-parse --verify "$CANDIDATE^2" >/dev/null
+          fi
           git -c core.hooksPath=/dev/null checkout --detach "$CANDIDATE"
       - name: Install toolchain
         working-directory: source

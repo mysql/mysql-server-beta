@@ -11,7 +11,7 @@ import textwrap
 import unittest
 
 from scripts.ce_merge.pipeline import SUITES
-from scripts.ce_merge.policy import load
+from scripts.ce_merge.policy import AUTOMATION_OWNERS, AUTOMATION_PATHS, load
 
 ROOT = Path(__file__).resolve().parents[3]
 WORKFLOWS = ROOT / ".github/workflows"
@@ -45,6 +45,15 @@ class PrConfigurationTests(unittest.TestCase):
             if name in ('mtr', 'merge-version-tests'):
                 self.assertIn('run_unit_tests.sh', workflow)
                 self.assertIn('run_mtr', workflow)
+
+    def test_trusted_paths_have_matching_code_owners(self):
+        lines = (ROOT / '.github/CODEOWNERS').read_text().splitlines()
+        owners = ['@' + owner for owner in AUTOMATION_OWNERS]
+        for path in AUTOMATION_PATHS:
+            pattern = '/' + path
+            if path.startswith('scripts/') or path in ('.github/workflows', '.github/actions'):
+                pattern += '/**'
+            self.assertIn(' '.join([pattern, *owners]), lines)
 
     def test_pr_targets_match_policy(self):
         for name in ("assign-codeowners", "clang-format", "mtr", "pr-build"):

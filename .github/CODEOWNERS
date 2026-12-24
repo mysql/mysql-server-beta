@@ -5,11 +5,13 @@
 
 # Keep automation and its ownership policy explicitly protected if the
 # temporary wildcard above is replaced with path-specific rules.
-/.github/CODEOWNERS @seemasundara @gopshank
+/.github/CODEOWNERS @seemasundara @gopshank @RidhaOracle
 /.github/codex/** @seemasundara @gopshank
 /.github/dependabot.yml @seemasundara @gopshank
-/.github/workflows/** @seemasundara @gopshank
-/scripts/ci/** @seemasundara @gopshank
-/scripts/ce_merge/** @seemasundara @gopshank
-/.github/ce-merge-*.json @seemasundara @gopshank
+/.github/actions/** @seemasundara @gopshank @RidhaOracle
+/scripts/security_sync/** @seemasundara @gopshank @RidhaOracle
+/.github/workflows/** @seemasundara @gopshank @RidhaOracle
+/scripts/ci/** @seemasundara @gopshank @RidhaOracle
+/scripts/ce_merge/** @seemasundara @gopshank @RidhaOracle
+/.github/ce-merge-*.json @seemasundara @gopshank @RidhaOracle
 /Docs/ce-merge-process.md @seemasundara @gopshank

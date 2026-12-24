@@ -9,9 +9,9 @@ from pathlib import Path
 
 from .git import MergeConflict, PublicGraph
 from .github import GitHub, OcaVerificationBlocked, authorization_identity
-from .invalidation import Actions, check_request
-from .policy import Blocked, require, load, sha
+from .policy import AUTOMATION_PATHS, Blocked, require, load, sha
 from .recovery import record_recovery
+from .revision import Actions, check_request
 
 
 SUITES = {
@@ -22,6 +22,51 @@ SUITES = {
 }
 
 
+class ResolutionBlocked(Blocked):
+    """The resolution comment already explains how to retry."""
+
+
+def resolution_notice(number, original):
+    return (f'Forward resolution for #{original}. Keep this PR open. '
+            f'Use `/integrate #{number}` on #{original}, including any other required resolution PRs.')
+
+
+def link_resolution(github, pr, original):
+    github.comment(pr, 'resolution',
+                   f"<!-- source-pr:{original} -->\n{resolution_notice(pr['number'], original)}")
+
+
+def check_standalone(graph, github, policy, pr, base):
+    """Find earlier PR heads brought in by a merge, including bundled candidates."""
+    chain = policy['branches']
+    earlier = chain[:chain.index(pr['base']['ref'])]
+    if not earlier:
+        return
+    head = sha(pr['head']['sha'])
+    # Only consider commits introduced by this PR. Never match a resolution
+    # already present in the target's history, or an ordinary linear source.
+    history = graph.run('rev-list', '--parents', '--max-count=10001', head, '--not', sha(base))
+    rows = [line.split() for line in history.splitlines()]
+    require(len(rows) <= 10000, 'Candidate history exceeds inspection limit')
+    if not any(len(row) >= 3 for row in rows):
+        return
+    # Exclude the source's own first-parent line. A merge from a topic
+    # branch should not classify the topic's first-parent commits as resolutions.
+    incoming = {row[0]: row[1:] for row in rows}
+    cursor = head
+    while cursor in incoming:
+        parents = incoming.pop(cursor)
+        if not parents:
+            break
+        cursor = parents[0]
+    matches = [number for number, tip in github.earlier_pulls(earlier) if tip in incoming]
+    if not matches:
+        return
+    require(len(matches) == 1, 'Multiple earlier PRs in this merge. Integrate from the earliest source PR.')
+    link_resolution(github, pr, matches[0])
+    raise ResolutionBlocked(resolution_notice(pr['number'], matches[0]))
+
+
 def source(github, policy, number, identity=None):
     pr = github.pull(number)
     require(pr['base']['repo']['full_name'] == policy['repository'], 'Wrong repository')
@@ -29,15 +74,22 @@ def source(github, policy, number, identity=None):
     require(pr['state'] == 'open' and not pr['draft'],
             'Source PR is not in the expected state')
     require(identity is None or authorization_identity(pr) == identity, 'Source PR changed; start a new run')
+    original = github.resolution_source(number)
+    if original is not None:
+        raise ResolutionBlocked(resolution_notice(number, original))
     body = re.sub(r'<!--.*?-->', '', pr.get('body') or '', flags=re.S)
     require(not re.search(r'^\s*(?:Resolution-PR|Merge-Through|Merge-Reason|Upmerge[^:]*|Backport[^:]*):',
                           body, re.M | re.I), 'Remove obsolete merge metadata; this pipeline uses only the fixed branch chain')
+    check_oca(github, policy, pr)
+    github.reviewed(pr)
+    return pr
+
+
+def check_oca(github, policy, pr):
     try:
         github.oca(pr)
-    except OcaVerificationBlocked:
-        message = ("⚠️ **Integration blocked — OCA verification required.**\n\n"
-                   "Please ensure you have signed the [Oracle Contributor Agreement (OCA)]"
-                   "(https://oca.opensource.oracle.com) before retrying `/integrate`.")
+    except OcaVerificationBlocked as error:
+        message = f"Integration blocked. {error}"
         if run_id := os.environ.get('GITHUB_RUN_ID'):
             message += f"\n\n[Integration run](https://github.com/{policy['repository']}/actions/runs/{run_id})"
         try:
@@ -45,8 +97,6 @@ def source(github, policy, number, identity=None):
         except (Blocked, ConnectionError) as report_error:
             logging.warning("Could not report the OCA blocker on the PR: %s", report_error)
         raise
-    github.reviewed(pr, require_approval=policy.get("require_approval", True))
-    return pr
 
 
 def authorize(github, policy, event):
@@ -57,15 +107,10 @@ def authorize(github, policy, event):
     body = comment['body'].strip()
     command = re.fullmatch(
         r'/integrate((?: #[1-9][0-9]{0,9})*)'
-        r'((?: --(?:prepare-forward=[A-Za-z0-9._/-]+|'
-        r'null-merge=[A-Za-z0-9._/-]+(?:,[A-Za-z0-9._/-]+)*)){0,2})', body)
-    require(command, 'Use /integrate [#<resolution-PR> ...] [--prepare-forward=<branch>] '
-            '[--null-merge=<branch>,...] on the original PR')
+        r'(?: --null-merge=([A-Za-z0-9._/-]+(?:,[A-Za-z0-9._/-]+)*))?', body)
+    require(command, 'Use /integrate [#<resolution-PR> ...] [--null-merge=<branch>,...] on the original PR')
     resolutions = [int(word[1:]) for word in command[1].split()]
-    options = command[2].split()
-    values = dict(option.split('=', 1) for option in options)
-    require(len(values) == len(options), 'Each integration option may appear only once')
-    null_merge = tuple(values['--null-merge'].split(',')) if '--null-merge' in values else ()
+    null_merge = tuple(command[2].split(',')) if command[2] else ()
     require(len(set(null_merge)) == len(null_merge), 'Null-merge targets must be distinct')
     require(len(resolutions) < len(policy['branches']) and len(set(resolutions)) == len(resolutions),
             'Specify at most one resolution PR per forward merge')
@@ -76,8 +121,7 @@ def authorize(github, policy, event):
     require(live['issue_url'].endswith(f'/repos/{policy["repository"]}/issues/{event["issue"]["number"]}'),
             'Wrong PR comment')
     require(github.can_integrate(live['user']['login']), 'Only a collaborator with Write, Maintain, or Admin access may integrate')
-    return (int(event['issue']['number']), live['user']['login'], resolutions,
-            values.get('--prepare-forward'), null_merge)
+    return int(event['issue']['number']), live['user']['login'], resolutions, null_merge
 
 
 def reviewed_resolution(github, policy, number):
@@ -86,20 +130,42 @@ def reviewed_resolution(github, policy, number):
             f'Resolution PR #{number} targets another repository')
     require(pr['state'] == 'open' and not pr['draft'],
             f'Resolution PR #{number} must be open and ready for review')
-    github.reviewed(pr, require_approval=policy.get("require_approval", True))
+    check_oca(github, policy, pr)
+    github.reviewed(pr)
     return dict(number=number, branch=pr['base']['ref'], head=sha(pr['head']['sha']),
                 identity=authorization_identity(pr))
 
 
-def build_candidates(graph, github, number, head, steps, resolutions, directory,
-                     prepare_forward, null_merge):
+def check_automation(graph, github, source_pr, steps, resolutions):
+    # Compare the actual trees, including deletes, moves and conflict resolutions.
+    # A generated forward merge carries the most recent reviewed PR forward.
+    responsible = None
+    checked = set()
+    for step in steps:
+        responsible = resolutions.get(step['branch'], responsible)
+        number = responsible['number'] if responsible else source_pr['number']
+        if number in checked:
+            continue
+        if graph.run('diff', '--no-renames', '--name-only', '-z', sha(step['base_sha']),
+                     sha(step['after']), '--', *AUTOMATION_PATHS):
+            pr = github.pull(number) if responsible else source_pr
+            if responsible:
+                require(authorization_identity(pr) == responsible['identity'], 'Resolution changed during review')
+            github.reviewed(pr, automation=True)
+            checked.add(number)
+
+
+def build_candidates(graph, github, number, head, steps, resolutions, directory, null_merge):
     previous = head
     for index, step in enumerate(steps):
         branch, base = step['branch'], step['base_sha']
         resolution = resolutions.get(branch)
         graph.inspect(base, previous)
         parents = graph.parents(resolution['head']) if resolution else None
-        if branch in null_merge:
+        if index == 0 and graph.ancestor(base, head):
+            candidate = head
+            tree = graph.tree(head)
+        elif branch in null_merge:
             tree = graph.tree(base)
             candidate = graph.commit(tree, [base, previous], f'CE integration #{number}: null merge into {branch}')
         elif parents == [base, previous]:
@@ -111,20 +177,22 @@ def build_candidates(graph, github, number, head, steps, resolutions, directory,
             except MergeConflict as conflict:
                 raise record_recovery(graph, github, number, index, steps, previous, resolutions,
                                       directory, paths=conflict.paths, resolution_parents=parents) from None
-            if branch == prepare_forward:
-                raise record_recovery(graph, github, number, index, steps, previous, resolutions,
-                                      directory, requested=True)
             if resolution:
                 raise record_recovery(graph, github, number, index, steps, previous, resolutions,
                                       directory, resolution_parents=parents)
             candidate = graph.commit(tree, [base, previous], f'CE integration #{number} into {branch}')
         graph.inspect(base, candidate)
+        if resolution:
+            linked = github.resolution_source(resolution['number'])
+            require(linked in (None, number), 'Resolution PR is linked to a different source PR')
+            if linked is None:
+                link_resolution(github, resolution, number)
         step.update(tree=tree, after=candidate)
         previous = candidate
 
 
 def prepare(github, policy, number, directory, actor, resolution_numbers=(), *,
-            prepare_forward=None, null_merge=(), requested_head=None):
+            null_merge=(), requested_head=None):
     pr = source(github, policy, number)
     require(requested_head is None or pr['head']['sha'] == requested_head,
             'PR changed during authorization. Post a fresh /integrate.')
@@ -137,13 +205,10 @@ def prepare(github, policy, number, directory, actor, resolution_numbers=(), *,
         require(branch in affected[1:] and branch not in resolutions,
                 f'Resolution PR #{resolution_number} must target a distinct later branch')
         resolutions[branch] = resolution
-    if prepare_forward is not None:
-        require(prepare_forward in affected[1:] and prepare_forward not in resolutions,
-                '--prepare-forward must target a later branch without a supplied resolution PR')
     require(len(null_merge) == len(set(null_merge)) and set(null_merge) <= set(affected[1:]),
             '--null-merge must name distinct later branches')
-    require(not set(null_merge).intersection(resolutions) and prepare_forward not in null_merge,
-            '--null-merge cannot target a branch with a resolution PR or --prepare-forward')
+    require(not set(null_merge).intersection(resolutions),
+            '--null-merge cannot target a branch with a resolution PR')
     pr_heads = {number: pr['head']['sha']}
     pr_heads.update((resolution['number'], resolution['head']) for resolution in resolutions.values())
     with PublicGraph(policy) as graph:
@@ -156,12 +221,13 @@ def prepare(github, policy, number, directory, actor, resolution_numbers=(), *,
             require(current == expected,
                     f'PR #{pr_number} changed during preparation from {expected[:12]} '
                     f'to {current[:12]}. Review the updated PR and retry the original command.')
+        check_standalone(graph, github, policy, pr, heads[affected[0]])
         for lower, higher in zip(affected, affected[1:]):
             require(graph.ancestor(heads[lower], heads[higher]), 'Version branches need forward merging first')
         steps = [{'branch': b, 'base_sha': heads[b]} for b in affected]
-        build_candidates(graph, github, number, pr['head']['sha'], steps, resolutions, directory,
-                         prepare_forward, null_merge)
+        build_candidates(graph, github, number, pr['head']['sha'], steps, resolutions, directory, null_merge)
         require(steps[0]['tree'] != graph.tree(steps[0]['base_sha']), 'Source has no changes')
+        check_automation(graph, github, pr, steps, resolutions)
         graph.export_candidates(steps, directory / 'candidates.bundle')
     for step in steps:
         step['suites'] = policy.get('ci_suites', {}).get(step['branch'], SUITES)
@@ -182,11 +248,15 @@ def publish(github, policy, plan, directory):
     null_merge = set(plan.get('null_merge', ()))
     with PublicGraph(policy) as graph:
         graph.restore_candidates(steps, directory / 'candidates.bundle')
+        check_standalone(graph, github, policy, pr, steps[0]['base_sha'])
         previous = plan['head']
-        for step in steps:
+        for index, step in enumerate(steps):
             base, candidate = step['base_sha'], step['after']
-            require(graph.parents(candidate) == [base, previous]
-                    and graph.tree(candidate) == step['tree'],
+            if index == 0 and graph.ancestor(base, previous):
+                valid_history = candidate == previous
+            else:
+                valid_history = graph.parents(candidate) == [base, previous]
+            require(valid_history and graph.tree(candidate) == step['tree'],
                     'Candidate differs from the tested merge plan')
             if step['branch'] in null_merge:
                 require(step['tree'] == graph.tree(base), 'Null merge changed the destination tree')
@@ -195,8 +265,10 @@ def publish(github, policy, plan, directory):
         candidates = {step['branch']: step['after'] for step in steps[1:]}
         for resolution in plan['resolutions']:
             require(candidates.get(resolution['branch']) == resolution['head']
+                    and github.resolution_source(resolution['number']) in (None, plan['pr'])
                     and reviewed_resolution(github, policy, resolution['number']) == resolution,
                     f'Resolution PR #{resolution["number"]} changed; start a new run')
+        check_automation(graph, github, pr, steps, {r['branch']: r for r in plan['resolutions']})
         require(github.can_integrate(plan['actor']), 'Integration maintainer no longer has access')
         moved = []
         affected = set()
@@ -215,7 +287,7 @@ def publish(github, policy, plan, directory):
             if resolutions:
                 details += f' Refresh affected resolution PRs as needed: {", ".join(resolutions)}.'
             raise Blocked(details + '\n\n' + '\n'.join(moved))
-        graph.push_candidates(steps, github.token())
+        graph.push_candidates(steps, github.publication_token())
 
     links = [f'- `{step["branch"]}` [`{step["after"][:12]}`]'
              f'(https://github.com/{policy["repository"]}/commit/{step["after"]})' for step in steps]
@@ -226,7 +298,7 @@ def publish(github, policy, plan, directory):
 
 
 def report_blocker(github, number, key, run_url, error):
-    if isinstance(error, OcaVerificationBlocked):
+    if isinstance(error, (OcaVerificationBlocked, ResolutionBlocked)):
         return
     try:
         github.comment({'number': number}, key,
@@ -237,29 +309,24 @@ def report_blocker(github, number, key, run_url, error):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('phase', choices=['prepare', 'publish', 'failure'])
+    parser.add_argument('phase', choices=['prepare', 'publish'])
     parser.add_argument('--directory', default='pipeline')
     args = parser.parse_args()
     policy = load('.github/ce-merge-policy.json')
     github = GitHub(policy)
-    github.verify_identity()
+    github.verify_repository()
     directory = Path(args.directory)
     run_url = (f"{os.environ['GITHUB_SERVER_URL']}/{policy['repository']}"
                f"/actions/runs/{os.environ['GITHUB_RUN_ID']}")
     event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
-    if args.phase == 'failure':
-        github.comment({'number': int(event['issue']['number'])}, 'failure',
-                       f'Integration failed. [View the failed run]({run_url})', fallback=True)
-        return
     if args.phase == 'prepare':
-        number, actor, resolutions, prepare_forward, null_merge = authorize(github, policy, event)
+        number, actor, resolutions, null_merge = authorize(github, policy, event)
         requested_head = check_request(Actions(), github, number, event['comment'])
         github.announce_start(number, int(event['comment']['id']), run_url)
         directory.mkdir(parents=True, exist_ok=True)
         try:
             steps = prepare(github, policy, number, directory, actor, resolutions,
-                            prepare_forward=prepare_forward, null_merge=null_merge,
-                            requested_head=requested_head)
+                            null_merge=null_merge, requested_head=requested_head)
         except Blocked as error:
             if not (directory / 'recovery.json').is_file():
                 report_blocker(github, number, 'preparation', run_url, error)
@@ -268,8 +335,14 @@ def main():
             output.write('versions=' + json.dumps(steps) + '\n')
     else:
         plan = json.loads((directory / 'plan.json').read_text())
-        check_request(Actions(), github, plan['pr'], event['comment'])
         try:
+            # Re-read the command after CI. An edited or deleted request cancels publication.
+            number, actor, resolutions, null_merge = authorize(github, policy, event)
+            require((number, actor, resolutions, null_merge) ==
+                    (plan['pr'], plan['actor'], [r['number'] for r in plan['resolutions']],
+                     tuple(plan['null_merge'])), 'Test plan differs from integration command')
+            require(check_request(Actions(), github, number, event['comment']) == plan['head'],
+                    'PR changed during testing. Post a fresh /integrate.')
             publish(github, policy, plan, directory)
         except Blocked as error:
             report_blocker(github, plan['pr'], 'publication', run_url, error)

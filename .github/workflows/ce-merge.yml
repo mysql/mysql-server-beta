@@ -18,8 +18,9 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: write
+      issues: read
     outputs:
-      command: ${{ steps.command.outputs.matched }}
       versions: ${{ steps.prepare.outputs.versions }}
       artifact: ${{ steps.candidates.outputs.artifact-id }}
     steps:
@@ -34,7 +35,7 @@ jobs:
             .github/ce-merge-policy.json
           sparse-checkout-cone-mode: false
       - id: command
-        name: Check the trimmed command before using the merge token
+        name: Check the trimmed command before preparation
         shell: python
         run: |
           import json, os
@@ -48,7 +49,6 @@ jobs:
         name: Prepare every affected version
         env:
           GH_TOKEN: ${{ github.token }}
-          CE_MERGE_TOKEN: ${{ secrets.CE_MERGE_TOKEN }}
         run: python3 -m scripts.ce_merge.pipeline prepare
       - id: candidates
         if: steps.prepare.outputs.versions != ''
@@ -69,7 +69,7 @@ jobs:
       - name: Post merge recovery on the original PR
         if: failure() && steps.prepare.outcome == 'failure' && hashFiles('pipeline/recovery.json') != ''
         env:
-          CE_MERGE_TOKEN: ${{ secrets.CE_MERGE_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           CE_CONFLICT_ARTIFACT_URL: ${{ steps.conflict.outputs.artifact-url }}
         run: python3 -m scripts.ce_merge.recovery
   tests:
@@ -99,6 +99,11 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: write
+      issues: read
+      statuses: write
+      id-token: write
+    environment: ce-merge-production
     steps:
       - *automation
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
@@ -106,20 +111,14 @@ jobs:
           artifact-ids: ${{ needs.prepare.outputs.artifact }}
           merge-multiple: true
           path: pipeline
+      - name: Request a repository-scoped publication token via OIDC
+        id: publisher
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.APP_CLIENT_ID }}
+          permission-contents: write
       - name: Publish the tested versions atomically
         env:
+          CE_PUBLISH_TOKEN: ${{ steps.publisher.outputs.token }}
           GH_TOKEN: ${{ github.token }}
-          CE_MERGE_TOKEN: ${{ secrets.CE_MERGE_TOKEN }}
         run: python3 -m scripts.ce_merge.pipeline publish
-  report-failure:
-    needs: [prepare, tests, merge]
-    if: failure() && !cancelled() && needs.prepare.outputs.command == 'true'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    steps:
-      - *automation
-      - name: Report failures without a detailed PR comment
-        env:
-          CE_MERGE_TOKEN: ${{ secrets.CE_MERGE_TOKEN }}
-        run: python3 -m scripts.ce_merge.pipeline failure

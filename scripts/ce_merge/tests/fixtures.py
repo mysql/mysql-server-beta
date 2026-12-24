@@ -47,11 +47,14 @@ class FakeGitHub:
         self.case = case
         self.approved = True
         self.oca_ok = True
+        self.unverified = set()
+        self.owner_reviews = set()
         self.authorized = True
         self.changed_rules = False
         self.missing_review = set()
         self.requested_changes = set()
         self.checks = []
+        self.links = {}
         self.pulls = {}
         self.add_pull(1, case.head, "lts", "contributor/ce")
 
@@ -68,28 +71,38 @@ class FakeGitHub:
     def branch(self, branch):
         return self.case.remote_git("rev-parse", "refs/heads/" + branch)
 
-    def token(self):
+    def publication_token(self):
         return None
 
     def can_integrate(self, actor):
         return actor == "owner" and self.authorized
 
-    def reviewed(self, pr, require_approval=True):
+    def reviewed(self, pr, require_approval=True, *, automation=False):
+        if automation and pr['number'] not in self.owner_reviews:
+            raise Blocked("Automation review missing")
         if pr["number"] in self.requested_changes:
             raise Blocked("A reviewer requested changes")
         if require_approval and (not self.approved or pr["number"] in self.missing_review):
             raise Blocked("Missing current maintainer review")
 
     def oca(self, pr):
-        if not self.oca_ok:
+        if not self.oca_ok or pr['number'] in self.unverified:
             raise Blocked("OCA missing")
 
     def status(self, *args, **kwargs):
         self.checks.append((args, kwargs))
         return {"id": len(self.checks), "created_at": "2026-10-01T10:00:00Z"}
 
-    def comment(self, *args):
-        pass
+    def earlier_pulls(self, branches):
+        return [(n, p['head']['sha']) for n, p in self.pulls.items()
+                if p['state'] == 'open' and p['base']['ref'] in branches]
+
+    def resolution_source(self, number):
+        return self.links.get(number)
+
+    def comment(self, pr, key, body):
+        if key == 'resolution':
+            self.links[pr['number']] = int(body.split('#')[1].split('.')[0])
 
     def summary(self, *args):
         pass

@@ -5,6 +5,14 @@ import re
 from pathlib import Path
 
 
+# Enforced by the App even when branch rules allow the App to bypass reviews.
+AUTOMATION_OWNERS = ("seemasundara", "gopshank", "RidhaOracle")
+AUTOMATION_PATHS = (
+    ".github/CODEOWNERS", ".github/workflows", ".github/actions",
+    "scripts/ci", "scripts/ce_merge", "scripts/security_sync", ".github/ce-merge-*.json",
+)
+
+
 class Blocked(Exception):
     """A public-safe reason why an operation cannot proceed."""
 
@@ -32,10 +40,6 @@ def load(path):
     policy = json.loads(Path(path).read_text())
     require(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", policy["repository"]),
             "Invalid repository name")
-    # TODO(release): Remove the beta "require_approval": false override from
-    # .github/ce-merge-policy.json to restore mandatory approval on all PRs.
-    require(isinstance(policy.get("require_approval", True), bool),
-            "require_approval must be a boolean")
     branches = policy["branches"]
     require(branches and len(set(branches)) == len(branches), "Invalid branch chain")
     for branch in branches:

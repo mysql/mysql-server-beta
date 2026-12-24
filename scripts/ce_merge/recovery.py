@@ -9,20 +9,18 @@ from .policy import Blocked, load
 
 
 def record_recovery(graph, github, number, index, steps, previous, resolutions,
-                    directory, *, paths=None, resolution_parents=None, requested=False):
+                    directory, *, paths=None, resolution_parents=None):
     step = steps[index]
     branch, base = step['branch'], step['base_sha']
     resolution = resolutions.get(branch)
-    if requested:
-        message = f'Forward merge candidate prepared for {branch}'
-    elif paths is not None:
+    if paths is not None:
         message = f'Conflict in {branch}'
     else:
         message = f'Resolution PR #{resolution["number"]} has different parents for {branch}'
     report = dict(pr=number, branch=branch, base=base, incoming=previous, message=message,
                   paths=list((paths or ())[:50]), ref=None, prerequisites=[],
                   resolution=resolution['number'] if resolution else None,
-                  actual_parents=resolution_parents, requested=requested)
+                  actual_parents=resolution_parents)
     if index:
         graph.export_candidates(steps[:index], directory / 'conflict.bundle')
         report['ref'] = f'refs/ce-candidates/{index - 1}'
@@ -33,11 +31,8 @@ def record_recovery(graph, github, number, index, steps, previous, resolutions,
 
 
 def details(report):
-    headline = report['message']
-    if not report['requested']:
-        headline = f'Integration blocked. {headline}'
     lines = [
-        f'**{headline}.**',
+        f"**Integration blocked. {report['message']}.**",
         '',
         f"- Destination tip (first parent): `{report['base']}`",
         f"- Incoming commit (second parent): `{report['incoming']}`",
@@ -54,7 +49,7 @@ def details(report):
                 reasons.append('incoming candidate differs')
         found = ', '.join(f'`{parent}`' for parent in actual) or 'none'
         lines.append(f"- Resolution PR #{report['resolution']} has different parents "
-                     f"({'; '.join(reasons)}). Found {found}. Recreate it and obtain any required approval.")
+                     f"({'; '.join(reasons)}). Found {found}. Recreate it and get fresh approval.")
     if report['paths']:
         lines.extend(('', 'Conflicting paths:', ''))
         lines.extend('    ' + json.dumps(path) for path in report['paths'])
@@ -64,8 +59,7 @@ def details(report):
 def retry_command(command, report):
     tokens = command.split()[1:]
     prs = [token for token in tokens if token.startswith('#')]
-    reached_preview = f"--prepare-forward={report['branch']}"
-    options = [token for token in tokens if not token.startswith('#') and token != reached_preview]
+    options = [token for token in tokens if not token.startswith('#')]
     if report['ref']:
         replaced = f"#{report['resolution']}"
         if replaced in prs:
@@ -79,7 +73,7 @@ def instructions(report, repository, server, run_id, artifact_url, command):
     run_url = f'{server}/{repository}/actions/runs/{run_id}'
     retry = retry_command(command, report)
     if not report['ref']:
-        return (f'{details(report)}\n\nResolve the conflict in the original PR and obtain any required '
+        return (f'{details(report)}\n\nResolve the conflict in the original PR and get fresh '
                 f'approval. Then retry with `{retry}`.\n\n[Integration run]({run_url})')
     if not artifact_url:
         return (f'{details(report)}\n\nThe recovery bundle upload failed. Rerun '
@@ -115,8 +109,8 @@ def instructions(report, repository, server, run_id, artifact_url, command):
         f'gh pr create --repo {repository} --base {branch} --head YOUR_FORK_OWNER:{branch_name} --fill',
         '```',
         '',
-        f'After any required reviews, comment `{retry}` on the original PR, '
-        'substituting the resolution PR number for `<resolution-PR>`.',
+        f'After the resolution PR is approved, comment `{retry}` on the original PR, '
+        'substituting the approved PR number for `<resolution-PR>`.',
     ]
     return '\n'.join(lines)
 
@@ -124,7 +118,7 @@ def instructions(report, repository, server, run_id, artifact_url, command):
 def main():
     policy = load('.github/ce-merge-policy.json')
     github = GitHub(policy)
-    github.verify_identity()
+    github.verify_repository()
     report = json.loads(Path('pipeline/recovery.json').read_text(encoding='utf-8'))
     event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text(encoding='utf-8'))
     body = instructions(

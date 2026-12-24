@@ -13,6 +13,8 @@ on:
       - '.github/workflows/clang-format.yml'
       - '.github/workflows/assign-codeowners.yml'
       - '.github/workflows/labeler.yml'
+      - .github/workflows/pr-revision.yml
+      - .github/CODEOWNERS
       - '.github/workflows/reset-pr-head-state.yml'
       - '.github/ce-merge-*.json'
       - '.github/workflows/ce-merge*.yml'

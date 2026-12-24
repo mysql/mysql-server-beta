@@ -52,10 +52,56 @@ class PipelineTests(unittest.TestCase):
         prepare(self.api, self.policy, 1, self.directory, 'owner', resolutions)
         return json.loads((self.directory / 'plan.json').read_text())
 
-    def test_push_between_command_check_and_preparation(self):
-        with self.assertRaisesRegex(Blocked, 'fresh /integrate'):
-            prepare(self.api, self.policy, 1, self.directory, 'owner', requested_head='a' * 40)
-        self.assertFalse((self.directory / 'plan.json').exists())
+    def test_authorization_through_atomic_publication_with_simulated_review(self):
+        from scripts.ce_merge.github import GitHub
+        from scripts.ce_merge.pipeline import authorize
+        api = GitHub(self.policy)
+        comment = dict(id=11, body='/integrate', user=dict(id=2, login='owner'),
+                       created_at='2026-11-03T10:00:00Z', updated_at='2026-11-03T10:00:00Z',
+                       issue_url='https://api.github.com/repos/example/ce/issues/1')
+        event = dict(action='created', comment=copy.deepcopy(comment),
+                     issue=dict(number=1, pull_request=dict(url='test')))
+        pr = self.api.pulls[1]
+        pr['labels'] = [{'name': 'OCA Verified'}]
+        review = dict(user=dict(login='reviewer'), state='APPROVED', commit_id=self.head)
+        responses = {
+            '/issues/comments/11': comment,
+            '/issues/1/comments?per_page=100&page=1': [],
+            '/pulls/1': pr,
+            '/collaborators/owner/permission': dict(role_name='admin'),
+            '/collaborators/reviewer/permission': dict(role_name='write'),
+            '/issues/1/events?per_page=100&page=1': [
+                dict(event='labeled', label=pr['labels'][0], actor=dict(login='owner'))],
+            '/pulls/1/reviews?per_page=100&page=1': [review],
+        }
+
+        def request(method, path, data=None):
+            if path == '/graphql':
+                threads = dict(nodes=[], pageInfo=dict(hasNextPage=False))
+                return dict(data=dict(repository=dict(pullRequest=dict(reviewThreads=threads))))
+            self.assertEqual(method, 'GET')
+            return responses[path.removeprefix('/repos/example/ce')]
+
+        api.request = request
+        api.branch = self.api.branch
+        api.status = self.api.status
+        api.comment = self.api.comment
+        api.summary = self.api.summary
+        with patch.dict(os.environ, GITHUB_REPOSITORY='example/ce'), \
+                patch.object(api, 'publication_token', return_value=None) as credential:
+            number, actor, *_ = authorize(api, self.policy, event)
+            prepare(api, self.policy, number, self.directory, actor)
+            plan = json.loads((self.directory / 'plan.json').read_text())
+            review['state'] = 'DISMISSED'
+            with self.assertRaisesRegex(Blocked, 'Current-head approval'):
+                publish(api, self.policy, plan, self.directory)
+            credential.assert_not_called()
+            self.assertEqual(api.branch('trunk'), self.repo.base)
+            review['state'] = 'APPROVED'
+            publish(api, self.policy, plan, self.directory)
+            credential.assert_called_once_with()
+            for step in plan['steps']:
+                self.assertEqual(api.branch(step['branch']), step['after'])
 
     def test_prepare_changes_no_remote_branches_and_exports_testable_bundle(self):
         plan = self.plan()
@@ -81,14 +127,53 @@ class PipelineTests(unittest.TestCase):
     def test_publish_updates_all_three_branches_to_the_tested_commits(self):
         plan = self.plan()
         publish(self.api, self.policy, plan, self.directory)
+        self.assertEqual(self.api.branch(plan['steps'][0]['branch']), self.head)
         previous = self.head
-        for step in plan['steps']:
+        for step in plan['steps'][1:]:
             actual = self.api.branch(step['branch'])
             self.assertEqual(actual, step['after'])
             self.assertEqual(self.remote_git('show', '-s', '--format=%P', actual).split(),
                              [self.repo.base, previous])
             self.assertEqual(self.remote_git('rev-parse', actual + '^{tree}'), step['tree'])
             previous = actual
+
+    def test_multi_commit_pr_fast_forwards_only_the_source(self):
+        head = self.repo.commit('second.cc', 'int second;\n')
+        self.repo.git('push', str(self.remote), f'{head}:refs/pull/1/head')
+        self.api.pulls[1]['head']['sha'] = head
+        plan = self.plan()
+        self.assertEqual(plan['steps'][0]['after'], head)
+        publish(self.api, self.policy, plan, self.directory)
+        self.assertEqual(self.api.branch('lts'), head)
+        self.assertEqual(self.remote_git('show', '-s', '--format=%P', 'innovation').split(),
+                         [self.repo.base, head])
+
+    def test_diverged_source_still_creates_a_merge(self):
+        self.repo.git('checkout', 'lts')
+        tip = self.repo.commit('other.cc', 'int other;\n')
+        for branch in self.policy['branches']:
+            self.repo.git('push', str(self.remote), f'{tip}:refs/heads/{branch}')
+        plan = self.plan()
+        publish(self.api, self.policy, plan, self.directory)
+        self.assertEqual(self.remote_git('show', '-s', '--format=%P', 'lts').split(),
+                         [tip, self.head])
+
+    def test_proactive_resolution_uses_reviewed_source_head_without_bundle(self):
+        self.repo.git('checkout', 'innovation')
+        target = self.repo.commit('fix.cc', 'later branch change\n')
+        self.repo.git('push', str(self.remote), f'{target}:innovation', f'{target}:trunk')
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.repo.git('merge', '--no-ff', '--no-commit', self.head)
+        resolved = self.repo.commit('fix.cc', 'int combined;\n')
+        self.repo.git('push', str(self.remote), f'{resolved}:refs/pull/2/head')
+        self.api.add_pull(2, resolved, 'innovation', 'example/ce')
+        plan = self.plan(2)
+        self.assertFalse((self.directory / 'conflict.bundle').exists())
+        publish(self.api, self.policy, plan, self.directory)
+        self.assertEqual(self.api.branch('lts'), self.head)
+        self.assertEqual(self.api.branch('innovation'), resolved)
+        self.assertEqual(self.remote_git('show', '-s', '--format=%P', 'trunk').split(),
+                         [target, resolved])
 
     def use_deployment_policy(self, target):
         root = Path(__file__).resolve().parents[3]
@@ -105,8 +190,9 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual([s['branch'] for s in plan['steps']], self.policy['branches'])
         self.assertEqual(plan['steps'][0]['suites'], self.policy['ci_suites']['8.0'])
         publish(self.api, self.policy, plan, self.directory)
+        self.assertEqual(self.api.branch(plan['steps'][0]['branch']), self.head)
         previous = self.head
-        for step in plan['steps']:
+        for step in plan['steps'][1:]:
             actual = self.api.branch(step['branch'])
             self.assertEqual(actual, step['after'])
             self.assertEqual(self.remote_git('rev-parse', actual + '^2'), previous)
@@ -142,7 +228,7 @@ class PipelineTests(unittest.TestCase):
             actual = self.api.branch(branch)
             self.assertEqual(actual, step['after'])
             self.assertEqual(self.remote_git('show', '-s', '--format=%P', actual).split(),
-                             [original, previous])
+                             [original] if branch == '8.4' else [original, previous])
             self.assertEqual(self.remote_git('show', f'{branch}:fix.cc'), contents)
             if branch != '8.4':
                 self.assertEqual(self.remote_git('rev-parse', actual + '^{tree}'),
@@ -153,9 +239,6 @@ class PipelineTests(unittest.TestCase):
         for targets in (('lts',), ('other',), ('trunk', 'trunk')):
             with self.subTest(targets=targets), self.assertRaisesRegex(Blocked, 'distinct later'):
                 prepare(self.api, self.policy, 1, self.directory, 'owner', null_merge=targets)
-        with self.assertRaisesRegex(Blocked, 'cannot target'):
-            prepare(self.api, self.policy, 1, self.directory, 'owner', prepare_forward='trunk',
-                    null_merge=('trunk',))
         self.resolution_pull()
         with self.assertRaisesRegex(Blocked, 'cannot target'):
             prepare(self.api, self.policy, 1, self.directory, 'owner', [2], null_merge=('innovation',))
@@ -346,29 +429,6 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(self.remote_git('show', '-s', '--format=%P', trunk_resolution).split(),
                          [trunk_tip, innovation_resolution])
 
-    def test_beta_accepts_unapproved_source_and_resolution_but_honors_objections(self):
-        self.resolution_pull()
-        self.policy['require_approval'] = False
-        self.api.approved = False
-        plan = self.plan(2)
-        for number in (1, 2):
-            self.api.requested_changes.add(number)
-            with self.subTest(number=number), self.assertRaisesRegex(Blocked, 'requested changes'):
-                publish(self.api, self.policy, plan, self.directory)
-            self.api.requested_changes.clear()
-        self.policy['require_approval'] = True
-        with self.assertRaisesRegex(Blocked, 'Missing current maintainer review'):
-            publish(self.api, self.policy, plan, self.directory)
-        self.policy['require_approval'] = False
-        publish(self.api, self.policy, plan, self.directory)
-        self.assertEqual(self.api.branch('trunk'), plan['steps'][-1]['after'])
-
-    def test_invalid_approval_override_is_rejected(self):
-        path = self.root / 'policy.json'
-        path.write_text(json.dumps(dict(self.policy, require_approval=0)))
-        with self.assertRaisesRegex(Blocked, 'require_approval must be a boolean'):
-            load(path)
-
     def test_reviewed_resolution_is_used_in_the_tested_chain_and_atomically_published(self):
         incoming, resolved, target = self.resolution_pull()
         plan = self.plan(2)
@@ -384,6 +444,66 @@ class PipelineTests(unittest.TestCase):
                          [incoming, resolved, third['after']])
         self.assertEqual(self.remote_git('show', '-s', '--format=%P', third['after']).split(),
                          [target, resolved])
+
+    def test_resolution_oca_required_before_and_after_ci(self):
+        _, _, target = self.resolution_pull()
+        self.api.unverified.add(2)
+        with self.assertRaisesRegex(Blocked, 'OCA missing'):
+            self.plan(2)
+        self.api.unverified.clear()
+        plan = self.plan(2)
+        self.api.unverified.add(2)
+        with self.assertRaisesRegex(Blocked, 'OCA missing'):
+            publish(self.api, self.policy, plan, self.directory)
+        self.assertEqual(self.api.branch('innovation'), target)
+
+    def test_automation_owner_required_before_and_after_ci(self):
+        head = self.repo.commit('.github/workflows/test.yml', 'name: test')
+        self.repo.git('push', str(self.remote), 'HEAD:refs/pull/1/head')
+        self.api.pulls[1]['head']['sha'] = head
+        with self.assertRaisesRegex(Blocked, 'Automation review missing'):
+            self.plan()
+        self.api.owner_reviews.add(1)
+        plan = self.plan()
+        self.api.owner_reviews.clear()
+        with self.assertRaisesRegex(Blocked, 'Automation review missing'):
+            publish(self.api, self.policy, plan, self.directory)
+        self.assertEqual(self.api.branch('lts'), self.repo.base)
+
+    def test_resolution_cannot_add_unreviewed_automation(self):
+        _, _, target = self.resolution_pull()
+        self.repo.commit('scripts/ce_merge/pipeline.py', '# change')
+        tree = self.repo.git('rev-parse', 'HEAD^{tree}')
+        head = self.repo.git('commit-tree', tree, '-p', target, '-p', self.head, '-m', 'Resolve')
+        self.repo.git('push', str(self.remote), f'+{head}:refs/pull/2/head')
+        self.api.pulls[2]['head']['sha'] = head
+        self.api.owner_reviews.add(1)
+        with self.assertRaisesRegex(Blocked, 'Automation review missing'):
+            self.plan(2)
+        self.api.owner_reviews.add(2)
+        self.plan(2)
+
+    def test_resolution_cannot_publish_independently_even_after_source_closes(self):
+        _, resolved, target = self.resolution_pull()
+        for state in ('open', 'closed'):
+            self.api.pulls[1]['state'] = state
+            with self.assertRaisesRegex(Blocked, '/integrate #2.*on #1'):
+                prepare(self.api, self.policy, 2, self.directory, 'owner')
+        self.assertEqual(self.api.branch('innovation'), target)
+        self.api.pulls[1]['state'] = 'open'
+        plan = self.plan(2)
+        publish(self.api, self.policy, plan, self.directory)
+        self.assertEqual(self.api.branch('innovation'), resolved)
+
+    def test_resolution_discovered_during_ci_blocks_publication(self):
+        _, _, target = self.resolution_pull()
+        self.api.pulls[1]['state'] = 'closed'
+        prepare(self.api, self.policy, 2, self.directory, 'owner')
+        plan = json.loads((self.directory / 'plan.json').read_text())
+        self.api.pulls[1]['state'] = 'open'
+        with self.assertRaisesRegex(Blocked, '/integrate #2'):
+            publish(self.api, self.policy, plan, self.directory)
+        self.assertEqual(self.api.branch('innovation'), target)
 
     def test_resolution_with_wrong_parent_order_is_rejected(self):
         self.resolution_pull(reverse_parents=True)
@@ -402,20 +522,13 @@ class PipelineTests(unittest.TestCase):
         self.assertIn('different parents', summary.call_args.args[0])
 
     def test_reviewed_forward_resolution_overrides_clean_automatic_merge(self):
-        with self.assertRaises(Blocked):
-            prepare(self.api, self.policy, 1, self.directory, 'owner', prepare_forward='innovation')
-        self.assertFalse((self.directory / 'plan.json').exists())
-        self.assertEqual(self.api.branch('lts'), self.repo.base)
-        self.repo.git('fetch', str(self.directory / 'conflict.bundle'), 'refs/ce-candidates/0')
-        incoming = self.repo.git('rev-parse', 'FETCH_HEAD')
+        incoming = self.head
         self.repo.git('checkout', '-b', 'innovation-override', self.repo.base)
         self.repo.git('merge', '--no-ff', '--no-commit', incoming)
         resolved = self.repo.commit('fix.cc', 'int innovation_fix;\n')
         self.repo.git('push', str(self.remote), f'{resolved}:refs/pull/2/head')
         self.api.add_pull(2, resolved, 'innovation', 'example/ce')
 
-        with self.assertRaisesRegex(Blocked, 'later branch without a supplied resolution PR'):
-            prepare(self.api, self.policy, 1, self.directory, 'owner', [2], prepare_forward='innovation')
         plan = self.plan(2)
         self.assertEqual(plan['steps'][1]['after'], resolved)
         publish(self.api, self.policy, plan, self.directory)
@@ -452,6 +565,19 @@ class PipelineTests(unittest.TestCase):
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_only_publication_can_request_the_app_token(self):
+        workflow = (Path(__file__).resolve().parents[3] / '.github/workflows/ce-merge.yml').read_text()
+        earlier, merge = workflow.split('\n  merge:\n', 1)
+        self.assertNotIn('secrets.', workflow)
+        self.assertNotRegex(workflow, r'(?m)^ +contents: write$')
+        for marker in ('id-token: write', 'actions/create-github-app-token@',
+                       'permission-contents: write', 'CE_PUBLISH_TOKEN:', 'environment:'):
+            self.assertNotIn(marker, earlier)
+            self.assertEqual(merge.count(marker), 1)
+        self.assertNotIn('private-key:', merge)
+        self.assertIn('client-id: ${{ vars.APP_CLIENT_ID }}', merge)
+
+
     def test_workflow_waits_for_all_version_tests_before_publishing(self):
         workflows = Path(__file__).resolve().parents[3] / '.github/workflows'
         workflow = (workflows / 'ce-merge.yml').read_text()
@@ -463,7 +589,6 @@ class WorkflowTests(unittest.TestCase):
         version_tests = (workflows / 'merge-version-tests.yml').read_text()
         self.assertNotRegex(version_tests, r'(?m)^ +continue-on-error:')
         self.assertRegex(merge, r'(?m)^    needs: \[prepare, tests\]$')
-        merge = merge.split('\n  report-failure:\n', 1)[0]
         self.assertNotRegex(merge, r'(?m)^ +if:')
         self.assertIn('python3 -m scripts.ce_merge.pipeline publish', merge)
 
@@ -481,19 +606,17 @@ class AuthorizationTests(unittest.TestCase):
         api.repo.return_value = comment
         api.can_integrate.return_value = True
         with patch.dict(os.environ, GITHUB_REPOSITORY='example/ce'):
-            self.assertEqual(authorize(api, POLICY, event), (1, 'owner', [], None, ()))
+            self.assertEqual(authorize(api, POLICY, event), (1, 'owner', [], ()))
             event['comment']['body'] = comment['body'] = '/integrate #23'
-            self.assertEqual(authorize(api, POLICY, event), (1, 'owner', [23], None, ()))
+            self.assertEqual(authorize(api, POLICY, event), (1, 'owner', [23], ()))
             event['comment']['body'] = comment['body'] = '/integrate #23 #24'
             three_versions = dict(POLICY, branches=['lts', 'innovation', 'trunk'])
-            self.assertEqual(authorize(api, three_versions, event), (1, 'owner', [23, 24], None, ()))
-            event['comment']['body'] = comment['body'] = '/integrate #23 --prepare-forward=trunk'
-            self.assertEqual(authorize(api, three_versions, event), (1, 'owner', [23], 'trunk', ()))
+            self.assertEqual(authorize(api, three_versions, event), (1, 'owner', [23, 24], ()))
             event['comment']['body'] = comment['body'] = '/integrate --null-merge=9.7,trunk'
-            self.assertEqual(authorize(api, three_versions, event), (1, 'owner', [], None, ('9.7', 'trunk')))
-            event['comment']['body'] = comment['body'] = '/integrate #23 --null-merge=9.7 --prepare-forward=trunk'
-            self.assertEqual(authorize(api, three_versions, event), (1, 'owner', [23], 'trunk', ('9.7',)))
-            for invalid in ('/integrate 23', '/integrate #23 #23', '/integrate #0', '/integrate #23;',
+            self.assertEqual(authorize(api, three_versions, event), (1, 'owner', [], ('9.7', 'trunk')))
+            event['comment']['body'] = comment['body'] = '/integrate #23 --null-merge=9.7'
+            self.assertEqual(authorize(api, three_versions, event), (1, 'owner', [23], ('9.7',)))
+            for invalid in ('/integrate --prepare-forward=trunk', '/integrate 23', '/integrate #23 #23', '/integrate #0', '/integrate #23;',
                             '/integrate --null-merge=', '/integrate --null-merge=trunk,',
                             '/integrate --null-merge=trunk,,9.7', '/integrate --null-merge=trunk,trunk',
                             '/integrate --null-merge=trunk --null-merge=9.7'):
