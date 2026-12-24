@@ -5,6 +5,14 @@ import re
 from pathlib import Path
 
 
+# Enforced by the App even when branch rules allow the App to bypass reviews.
+AUTOMATION_OWNERS = ("seemasundara", "gopshank", "RidhaOracle")
+AUTOMATION_PATHS = (
+    ".github/CODEOWNERS", ".github/workflows", ".github/actions",
+    "scripts/ci", "scripts/ce_merge", "scripts/security_sync", ".github/ce-merge-*.json",
+)
+
+
 class Blocked(Exception):
     """A public-safe reason why an operation cannot proceed."""
 

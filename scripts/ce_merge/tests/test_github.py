@@ -4,8 +4,38 @@ import copy
 import os
 import unittest
 from unittest.mock import MagicMock, patch
-from scripts.ce_merge.github import GitHub
+from scripts.ce_merge.github import GitHub, OcaVerificationBlocked
+from scripts.ce_merge.pipeline import source
 from scripts.ce_merge.policy import Blocked
+
+
+class StartNotificationTests(unittest.TestCase):
+    def test_each_request_gets_a_reaction_and_new_run_link(self):
+        api = GitHub({})
+        api.repo = MagicMock()
+        for comment_id in (21, 22):
+            url = f"https://github.com/org/ce/actions/runs/{comment_id + 100}"
+            api.announce_start(12, comment_id, url)
+            reaction, link = api.repo.call_args_list[-2:]
+            self.assertEqual(reaction.args, (f"/issues/comments/{comment_id}/reactions",
+                                             "POST", {"content": "rocket"}))
+            self.assertEqual(link.args[:2], ("/issues/12/comments", "POST"))
+            self.assertIn(f"]({url})", link.args[2]["body"])
+
+    def test_reaction_failure_still_posts_link(self):
+        api = GitHub({})
+        api.repo = MagicMock(side_effect=[Blocked("HTTP 403"), None])
+        with self.assertLogs(level="WARNING"):
+            api.announce_start(12, 21, "https://github.com/org/ce/actions/runs/123")
+        self.assertEqual(api.repo.call_args.args[:2], ("/issues/12/comments", "POST"))
+
+
+    def test_start_notification_failure_does_not_mask_authorization(self):
+        api = GitHub({})
+        api.repo = MagicMock(side_effect=Blocked("HTTP 403"))
+        with self.assertLogs(level="WARNING") as logs:
+            api.announce_start(12, 21, "https://github.com/org/ce/actions/runs/123")
+        self.assertIn("Could not post integration start", logs.output[-1])
 
 
 class ReviewTests(unittest.TestCase):
@@ -35,6 +65,19 @@ class ReviewTests(unittest.TestCase):
         else:
             raise AssertionError(payload["query"])
         return {"data": {"repository": {"pullRequest": value}}}
+
+    def test_automation_requires_an_independent_current_owner_review(self):
+        with self.assertRaisesRegex(Blocked, '@RidhaOracle'):
+            self.api.reviewed(self.pr, automation=True)
+        self.reviews[0]['user']['login'] = 'ridhaoracle'
+        self.api.reviewed(self.pr, automation=True)
+        self.pr['user']['login'] = 'RidhaOracle'
+        with self.assertRaisesRegex(Blocked, '@RidhaOracle'):
+            self.api.reviewed(self.pr, automation=True)
+        self.pr['user']['login'] = 'contributor'
+        self.reviews[0]['commit_id'] = 'a' * 40
+        with self.assertRaisesRegex(Blocked, '@RidhaOracle'):
+            self.api.reviewed(self.pr, automation=True)
 
     def test_current_maintainer_review_passes_without_codeowners(self):
         self.api.reviewed(self.pr)
@@ -157,12 +200,34 @@ class ReviewTests(unittest.TestCase):
         self.role = "write"
         self.api.oca(self.pr)
         self.role = "read"
-        with self.assertRaises(Blocked):
+        with self.assertRaisesRegex(OcaVerificationBlocked, r"Untrusted `OCA Verified`.*remove and reapply.*`/integrate`"):
             self.api.oca(self.pr)
         self.role = "write"
         self.events.append(dict(self.events[0], event="unlabeled"))
-        with self.assertRaises(Blocked):
+        with self.assertRaisesRegex(OcaVerificationBlocked, "Untrusted `OCA Verified`"):
             self.api.oca(self.pr)
+
+    def test_legacy_oca_label_does_not_count(self):
+        self.pr["labels"] = [{"name": "oca:verified"}]
+        with self.assertRaisesRegex(OcaVerificationBlocked, r"Missing `OCA Verified`.*apply the label.*`/integrate`"):
+            self.api.oca(self.pr)
+
+    def test_oca_blocker_posts_recovery_on_the_original_pr(self):
+        self.pr.update(state="open", draft=False, labels=[])
+        self.pr["base"].update(ref="trunk", repo={"full_name": "org/ce"})
+        self.api.pull = MagicMock(return_value=self.pr)
+        self.api.resolution_source = MagicMock(return_value=None)
+        self.api.comment = MagicMock()
+        policy = {**self.api.policy, "branches": ["trunk"]}
+        with patch.dict(os.environ, {"GITHUB_RUN_ID": "123"}):
+            with self.assertRaises(OcaVerificationBlocked):
+                source(self.api, policy, 12)
+        pr, key, body = self.api.comment.call_args.args
+        self.assertEqual(pr["number"], 12)
+        self.assertEqual(key, "oca-verification")
+        self.assertIn("Missing `OCA Verified`", body)
+        self.assertIn("same arguments", body)
+        self.assertIn("https://github.com/org/ce/actions/runs/123", body)
 
 
 class IdentityAndReportingTests(unittest.TestCase):
@@ -176,12 +241,32 @@ class IdentityAndReportingTests(unittest.TestCase):
         self.api.pages = MagicMock(return_value=[])
         self.pr = {"number": 1, "head": {"sha": "a" * 40}}
 
-    def test_token_must_belong_to_the_configured_automation_account(self):
-        self.api.request = MagicMock(return_value={"id": 42})
-        self.api.verify_identity()
-        self.api.request.return_value = {"id": 99}
-        with self.assertRaisesRegex(Blocked, "configured automation account"):
-            self.api.verify_identity()
+    def test_only_reporting_bot_can_link_a_resolution(self):
+        from scripts.ce_merge.pipeline import link_resolution
+        link_resolution(self.api, self.pr, 17)
+        body = self.api.repo.call_args.args[2]['body']
+        self.api.pages.return_value = [{'user': {'id': 99}, 'body': body}]
+        self.assertIsNone(self.api.resolution_source(1))
+        self.api.pages.return_value.append({'user': {'id': 42}, 'body': body})
+        self.assertEqual(self.api.resolution_source(1), 17)
+
+    def test_publication_requires_separate_repository_scoped_installation_token(self):
+        os.environ.update(GITHUB_REPOSITORY="example/ce", GH_TOKEN="report", CE_PUBLISH_TOKEN="")
+        self.api.request = MagicMock()
+        with self.assertRaisesRegex(Blocked, "CE_PUBLISH_TOKEN"):
+            self.api.publication_token()
+        os.environ["CE_PUBLISH_TOKEN"] = "publish"
+        self.api.request.return_value = {"total_count": 1, "repositories": [{"full_name": "example/ce"}]}
+        self.assertEqual(self.api.publication_token(), "publish")
+        self.api.request.assert_called_once_with("GET", "/installation/repositories", token="publish")
+        self.assertEqual(self.api.token(), "report")
+        for count, repo in [(2, "example/ce"), (1, "example/other")]:
+            self.api.request.return_value = {"total_count": count, "repositories": [{"full_name": repo}]}
+            with self.assertRaisesRegex(Blocked, "scoped"):
+                self.api.publication_token()
+        os.environ["GITHUB_REPOSITORY"] = "other/ce"
+        with self.assertRaisesRegex(Blocked, "Wrong workflow"):
+            self.api.publication_token()
 
     def test_status_uses_commit_statuses_and_deduplicates_unchanged_results(self):
         self.api.status(self.pr, "Merge check", "failure", "CI did not pass")
