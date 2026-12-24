@@ -52,7 +52,7 @@ jobs:
         run: python3 -m scripts.ce_merge.pipeline prepare
       - id: candidates
         if: steps.prepare.outputs.versions != ''
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: merge-candidates
           path: pipeline/
@@ -60,7 +60,7 @@ jobs:
       - id: conflict
         name: Upload the proposed commit for conflict resolution
         if: failure() && steps.prepare.outcome == 'failure' && hashFiles('pipeline/conflict.bundle') != ''
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: merge-conflict
           path: pipeline/conflict.bundle
