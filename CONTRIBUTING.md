@@ -86,6 +86,11 @@ approved PR. The collaborator who applied `OCA Verified` must also have
 Write access or higher. Each resolution PR also needs its own `OCA Verified`
 label. Changes to protected automation need a current approval from one of
 the [automation owners](.github/CODEOWNERS).
+
+After pushing a new commit, wait for the **PR revision** workflow to record
+it and get approval for the new head. Then post a fresh `/integrate` comment
+on the original PR. Editing an earlier comment does not start a new run.
+
 One Actions pipeline prepares the complete forward chain, runs the full build,
 MTR, unit, and format jobs for every affected version, then publishes the tested
 commits in one atomic push. The original contributor commits are preserved in
