@@ -1,21 +1,25 @@
 # Copyright (c) 2026, Oracle and/or its affiliates.
 name: Merge Bot
+run-name: PR ${{ github.event.issue.number }} comment ${{ github.event.comment.id }}
 on:
   issue_comment:
     types: [created]
 permissions: {}
 concurrency:
-  group: ce-merge-${{ github.repository }}
+  group: ce-merge-pr-${{ github.repository }}-${{ github.event.issue.number }}
   cancel-in-progress: false
   queue: max
 jobs:
   prepare:
     if: >-
       github.event.issue.pull_request &&
-      (github.event.comment.body == '/integrate' || startsWith(github.event.comment.body, '/integrate #'))
+      contains(github.event.comment.body, '/integrate')
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      actions: read
+      pull-requests: write
+      issues: read
     outputs:
       versions: ${{ steps.prepare.outputs.versions }}
       artifact: ${{ steps.candidates.outputs.artifact-id }}
@@ -30,18 +34,31 @@ jobs:
             scripts/ce_merge
             .github/ce-merge-policy.json
           sparse-checkout-cone-mode: false
+      - id: command
+        name: Check the trimmed command before preparation
+        shell: python
+        run: |
+          import json, os
+          with open(os.environ["GITHUB_EVENT_PATH"]) as event:
+              body = json.load(event)["comment"]["body"].strip()
+          if body == "/integrate" or body.startswith("/integrate "):
+              with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                  print("matched=true", file=output)
       - id: prepare
+        if: steps.command.outputs.matched == 'true'
         name: Prepare every affected version
         env:
-          CE_MERGE_TOKEN: ${{ secrets.CE_MERGE_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: python3 -m scripts.ce_merge.pipeline prepare
       - id: candidates
+        if: steps.prepare.outputs.versions != ''
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: merge-candidates
           path: pipeline/
           retention-days: 1
-      - name: Upload the proposed commit for conflict resolution
+      - id: conflict
+        name: Upload the proposed commit for conflict resolution
         if: failure() && steps.prepare.outcome == 'failure' && hashFiles('pipeline/conflict.bundle') != ''
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
@@ -49,8 +66,15 @@ jobs:
           path: pipeline/conflict.bundle
           retention-days: 7
           overwrite: true
+      - name: Post merge recovery on the original PR
+        if: failure() && steps.prepare.outcome == 'failure' && hashFiles('pipeline/recovery.json') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CE_CONFLICT_ARTIFACT_URL: ${{ steps.conflict.outputs.artifact-url }}
+        run: python3 -m scripts.ce_merge.recovery
   tests:
     needs: prepare
+    if: needs.prepare.outputs.versions != ''
     permissions:
       contents: read
     strategy:
@@ -67,9 +91,19 @@ jobs:
       suites: ${{ toJSON(matrix.version.suites) }}
   merge:
     needs: [prepare, tests]
+    concurrency:
+      group: ce-merge-publish-${{ github.repository }}
+      cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      actions: read
+      pull-requests: write
+      issues: read
+      statuses: write
+      id-token: write
+    environment: ce-merge-production
     steps:
       - *automation
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
@@ -77,7 +111,14 @@ jobs:
           artifact-ids: ${{ needs.prepare.outputs.artifact }}
           merge-multiple: true
           path: pipeline
-      - name: Publish the demo candidates atomically
+      - name: Request a repository-scoped publication token via OIDC
+        id: publisher
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.APP_CLIENT_ID }}
+          permission-contents: write
+      - name: Publish the tested versions atomically
         env:
-          CE_MERGE_TOKEN: ${{ secrets.CE_MERGE_TOKEN }}
+          CE_PUBLISH_TOKEN: ${{ steps.publisher.outputs.token }}
+          GH_TOKEN: ${{ github.token }}
         run: python3 -m scripts.ce_merge.pipeline publish

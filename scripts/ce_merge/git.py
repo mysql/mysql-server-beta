@@ -61,6 +61,9 @@ class PublicGraph:
                    GIT_TERMINAL_PROMPT="0", GIT_AUTHOR_NAME="CE Merge Coordinator",
                    GIT_AUTHOR_EMAIL="ce-merge@localhost", GIT_COMMITTER_NAME="CE Merge Coordinator",
                    GIT_COMMITTER_EMAIL="ce-merge@localhost", GIT_NO_REPLACE_OBJECTS="1")
+        for key in ("GH_TOKEN", "CE_PUBLISH_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+                    "ACTIONS_ID_TOKEN_REQUEST_URL"):
+            env.pop(key, None)
         if commit_date is not None:
             env.update(GIT_AUTHOR_DATE=commit_date, GIT_COMMITTER_DATE=commit_date)
         if token:
